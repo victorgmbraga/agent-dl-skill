@@ -1,0 +1,1655 @@
+#!/usr/bin/env python3
+"""vps-download: baixa arquivos para esta VPS.
+
+Links http(s):// e ftp:// vão direto para o aria2c. Magnets, arquivos .torrent
+(locais ou por link) e info-hashes vão para a conta TorBox do usuário; quando o
+TorBox termina, o aria2c traz os arquivos para cá.
+
+Cada pedido vira um job em segundo plano (unidade systemd do usuário). O job
+continua se a sessão do agente acabar, pode ser consultado, retomado e
+cancelado, e nunca sobrescreve arquivos que já existem no destino.
+Dependências: Python 3 (só a biblioteca padrão) e aria2c.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import fcntl
+import getpass
+import hashlib
+import http.client
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+VERSION = "1.0.0"
+HOME = Path.home()
+
+
+def _env_path(name: str, default: Path) -> Path:
+    value = os.environ.get(name)
+    return Path(value).expanduser() if value else default
+
+
+STATE_DIR = _env_path("VPS_DOWNLOAD_STATE_DIR", HOME / ".local/state/vps-download")
+JOBS_DIR = STATE_DIR / "jobs"
+CONFIG_DIR = _env_path("VPS_DOWNLOAD_CONFIG_DIR", HOME / ".config/vps-download")
+KEY_FILE = CONFIG_DIR / "torbox_api_key"
+DEFAULT_DEST = _env_path("VPS_DOWNLOAD_DIR", HOME / "downloads")
+TORBOX_API = os.environ.get("VPS_DOWNLOAD_TORBOX_API", "https://api.torbox.app/v1/api").rstrip("/")
+PASSTHROUGH_ENV = ("VPS_DOWNLOAD_STATE_DIR", "VPS_DOWNLOAD_CONFIG_DIR", "VPS_DOWNLOAD_DIR", "VPS_DOWNLOAD_TORBOX_API")
+CMD = "~/.local/bin/vps-download"
+UA = f"vps-download/{VERSION}"
+STAGING = ".vps-download"  # pasta oculta dentro do destino com os downloads em andamento
+TORBOX_WAIT_LIMIT = 48 * 3600
+MAX_TORRENT_BYTES = 20 * 1024 * 1024
+DISK_MARGIN = 256 * 1024 * 1024
+ACTIVE = ("queued", "running")
+
+STATUS_PT = {
+    "queued": "na fila",
+    "running": "em andamento",
+    "done": "concluído",
+    "failed": "falhou",
+    "canceled": "cancelado",
+    "interrupted": "interrompido",
+}
+PLAN_NAMES = {0: "Free", 1: "Essential", 2: "Pro", 3: "Standard"}
+TB_STATES = {
+    "downloading": "baixando",
+    "uploading": "semeando",
+    "stalled (no seeds)": "parado, sem seeds",
+    "stalleddl": "parado, sem seeds",
+    "paused": "pausado",
+    "pauseddl": "pausado",
+    "completed": "completo",
+    "cached": "em cache",
+    "metadl": "buscando metadados",
+    "checkingresumedata": "verificando dados",
+    "checkingdl": "verificando",
+    "queueddl": "na fila do cliente",
+    "moving": "movendo arquivos",
+}
+ARIA2_ERRORS = {
+    1: "o download falhou",
+    2: "tempo esgotado",
+    3: "arquivo não encontrado no servidor",
+    4: "o servidor respondeu 'não encontrado' várias vezes",
+    5: "velocidade baixa demais",
+    6: "problema de rede",
+    7: "download interrompido",
+    8: "o servidor não permite retomar o download",
+    9: "sem espaço em disco",
+    13: "o arquivo já existe",
+    16: "não consegui criar o arquivo",
+    17: "erro de leitura/escrita no disco",
+    18: "não consegui criar a pasta",
+    19: "falha ao resolver o nome do servidor (DNS)",
+    22: "resposta HTTP inesperada",
+    23: "redirecionamentos demais",
+    24: "o servidor pediu autenticação",
+    29: "o servidor está sobrecarregado",
+}
+# Erros em que tentar de novo não ajuda (404, disco cheio, arquivo existente, autenticação...).
+ARIA2_PERMANENT = {3, 4, 9, 13, 16, 17, 18, 24, 28}
+TORBOX_MESSAGES = {
+    "BAD_TOKEN": f"o TorBox recusou a chave da API; configure de novo com: {CMD} torbox-key",
+    "NO_AUTH": f"falta a chave da API do TorBox; configure com: {CMD} torbox-key",
+    "AUTH_ERROR": "o TorBox não conseguiu verificar a chave agora",
+    "PLAN_RESTRICTED_FEATURE": "o plano da conta TorBox não permite isso",
+    "ACTIVE_LIMIT": "a conta TorBox atingiu o limite de downloads ativos",
+    "MONTHLY_LIMIT": "a conta TorBox atingiu o limite mensal de downloads",
+    "COOLDOWN_LIMIT": "a conta TorBox está em período de espera",
+    "DOWNLOAD_TOO_LARGE": "o torrent é maior do que o plano da conta TorBox permite",
+    "ITEM_NOT_ALLOWED": "o TorBox recusou este torrent",
+    "BOZO_TORRENT": "o TorBox considerou o .torrent inválido",
+    "DOWNLOAD_NOT_CACHED": "o torrent não está em cache no TorBox (pedido com --cached-only); nada foi adicionado",
+    "DAILY_BANDWIDTH_LIMIT_EXCEEDED": "a conta TorBox atingiu o limite diário de banda",
+    "RATE_LIMIT_EXCEEDED": "limite de requisições do TorBox atingido",
+    "NETWORK": "não consegui falar com o TorBox (rede)",
+}
+RETRYABLE = {
+    "RATE_LIMIT_EXCEEDED", "AUTH_UNAVAILABLE", "AUTH_ERROR", "DATABASE_ERROR", "UNKNOWN_ERROR",
+    "NO_SERVERS_AVAILABLE_ERROR", "DOWNLOAD_SERVER_ERROR", "SERVER_ERROR", "NETWORK",
+}
+
+
+class CLIError(Exception):
+    """Erro mostrado ao usuário sem traceback."""
+
+
+class JobFailed(Exception):
+    """Falha definitiva do job (vira status 'failed')."""
+
+
+class StopRequested(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason  # "cancel" ou "interrupt"
+
+
+# --------------------------------------------------------------------------- texto
+
+
+_SECRETS: set[str] = set()
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_URL_USERINFO = re.compile(r"((?:https?|ftp)://)[^/\s@]+@")
+_URL_QUERY = re.compile(r"((?:https?|ftp)://[^\s?#'\"<>]+)[?#][^\s'\"<>]*")
+
+
+def redact(text) -> str:
+    """Tira cores, credenciais e query strings (links assinados) de mensagens."""
+    text = _ANSI.sub("", str(text))
+    text = _URL_USERINFO.sub(r"\1***@", text)
+    text = _URL_QUERY.sub(r"\1?…", text)
+    for secret in _SECRETS:
+        if secret:
+            text = text.replace(secret, "***")
+    return text
+
+
+def fmt_bytes(n) -> str:
+    if n is None:
+        return "?"
+    value = float(n)
+    for unit in ("B", "kB", "MB", "GB", "TB"):
+        if abs(value) < 1000 or unit == "TB":
+            text = f"{value:.0f}" if unit == "B" else f"{value:.1f}"
+            return f"{text.replace('.', ',')} {unit}"
+        value /= 1000
+    return "?"
+
+
+def fmt_duration(seconds) -> str:
+    s = int(max(0, seconds or 0))
+    if s < 60:
+        return f"{s}s"
+    m, s = divmod(s, 60)
+    if m < 60:
+        return f"{m}min {s:02d}s"
+    h, m = divmod(m, 60)
+    if h < 48:
+        return f"{h}h {m:02d}min"
+    d, h = divmod(h, 24)
+    return f"{d}d {h}h"
+
+
+def ago(ts) -> str:
+    delta = time.time() - (ts or 0)
+    return "agora" if delta < 5 else f"há {fmt_duration(delta)}"
+
+
+# --------------------------------------------------------------------------- estado dos jobs
+
+
+def _job_file(jid: str, suffix: str) -> Path:
+    return JOBS_DIR / f"{jid}{suffix}"
+
+
+def ensure_state_dirs() -> None:
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    for d in (STATE_DIR, JOBS_DIR):
+        os.chmod(d, 0o700)
+
+
+def write_private(path: Path, data: bytes) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+
+
+def save_job(job: dict) -> None:
+    job["updated_at"] = time.time()
+    write_private(_job_file(job["id"], ".json"), json.dumps(job, ensure_ascii=False, indent=1).encode())
+
+
+def load_job(jid: str) -> dict:
+    try:
+        return json.loads(_job_file(jid, ".json").read_text())
+    except FileNotFoundError:
+        raise CLIError(f"job '{jid}' não encontrado. Liste os jobs com: {CMD} status") from None
+
+
+def all_jobs() -> list[dict]:
+    jobs = []
+    for p in JOBS_DIR.glob("*.json"):
+        try:
+            jobs.append(json.loads(p.read_text()))
+        except (OSError, ValueError):
+            continue
+    return sorted(jobs, key=lambda j: j.get("created_at", 0), reverse=True)
+
+
+def resolve_id(text: str) -> str:
+    jid = text.strip().lower()
+    if not re.fullmatch(r"[a-z0-9]{1,12}", jid):
+        raise CLIError(f"ID de job inválido: {text!r}")
+    if _job_file(jid, ".json").exists():
+        return jid
+    matches = sorted(p.stem for p in JOBS_DIR.glob(f"{jid}*.json"))
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        raise CLIError(f"'{jid}' corresponde a mais de um job: {', '.join(matches)}")
+    raise CLIError(f"job '{jid}' não encontrado. Liste os jobs com: {CMD} status")
+
+
+class JobLock:
+    """Lock exclusivo do job. O worker o segura enquanto roda."""
+
+    def __init__(self, jid: str):
+        self.path = _job_file(jid, ".lock")
+        self.fd: int | None = None
+
+    def acquire(self) -> bool:
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return False
+        self.fd = fd
+        return True
+
+    def release(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+class GlobalLock:
+    def __init__(self, name: str):
+        self.path = STATE_DIR / f"{name}.lock"
+        self.fd: int | None = None
+
+    def __enter__(self):
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)
+
+
+def worker_running(jid: str) -> bool:
+    lock = JobLock(jid)
+    if lock.acquire():
+        lock.release()
+        return False
+    return True
+
+
+def effective_status(job: dict) -> str:
+    status = job.get("status", "?")
+    if status in ACTIVE and time.time() - job.get("updated_at", 0) > 20 and not worker_running(job["id"]):
+        return "interrupted"
+    return status
+
+
+# --------------------------------------------------------------------------- fontes
+
+
+_HEX40 = re.compile(r"[0-9a-fA-F]{40}")
+_B32 = re.compile(r"[A-Za-z2-7]{32}")
+
+
+def parse_magnet(magnet: str):
+    query = urllib.parse.parse_qs(magnet.split("?", 1)[1] if "?" in magnet else "")
+    xts = query.get("xt", [])
+    infohash = None
+    for xt in xts:
+        if xt.lower().startswith("urn:btih:"):
+            value = xt[9:]
+            if _HEX40.fullmatch(value):
+                infohash = value.lower()
+            elif _B32.fullmatch(value):
+                infohash = base64.b32decode(value.upper()).hex()
+    if not infohash and not any(x.lower().startswith("urn:btmh:") for x in xts):
+        raise CLIError("magnet sem info-hash (falta xt=urn:btih:...)")
+    names = query.get("dn")
+    return infohash, (names[0].strip() or None) if names else None
+
+
+def _bdecode(data: bytes, i: int, depth: int = 0):
+    if depth > 64:
+        raise ValueError("aninhamento excessivo")
+    c = data[i:i + 1]
+    if c == b"i":
+        end = data.index(b"e", i)
+        return int(data[i + 1:end]), end + 1
+    if c == b"l":
+        i += 1
+        out = []
+        while data[i:i + 1] != b"e":
+            value, i = _bdecode(data, i, depth + 1)
+            out.append(value)
+        return out, i + 1
+    if c == b"d":
+        i += 1
+        out = {}
+        while data[i:i + 1] != b"e":
+            key, i = _bdecode(data, i, depth + 1)
+            value, i = _bdecode(data, i, depth + 1)
+            out[key] = value
+        return out, i + 1
+    if c.isdigit():
+        colon = data.index(b":", i)
+        size = int(data[i:colon])
+        start = colon + 1
+        if size < 0 or start + size > len(data):
+            raise ValueError("string truncada")
+        return data[start:start + size], start + size
+    raise ValueError("bencode inválido")
+
+
+def torrent_meta(data: bytes) -> dict:
+    """Info-hash (v1), nome e tamanho de um .torrent."""
+    try:
+        if not data.startswith(b"d"):
+            raise ValueError("não começa com dicionário")
+        i, info, span = 1, None, None
+        while data[i:i + 1] != b"e":
+            key, i = _bdecode(data, i)
+            start = i
+            value, i = _bdecode(data, i)
+            if key == b"info":
+                info, span = value, (start, i)
+        if not isinstance(info, dict):
+            raise ValueError("sem dicionário info")
+        raw_name = info.get(b"name.utf-8") or info.get(b"name") or b""
+        name = raw_name.decode("utf-8", "replace") if isinstance(raw_name, bytes) else ""
+        files = info.get(b"files")
+        if isinstance(files, list):
+            size = sum(int(f.get(b"length", 0)) for f in files if isinstance(f, dict))
+        elif isinstance(info.get(b"length"), int):
+            size = info[b"length"]
+        else:
+            size = None
+        return {"hash": hashlib.sha1(data[span[0]:span[1]]).hexdigest(), "name": name or None, "size": size}
+    except (ValueError, IndexError, TypeError, AttributeError, RecursionError):
+        raise CLIError("o arquivo não é um .torrent válido") from None
+
+
+def fetch_torrent_url(url: str) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as resp:
+            data = resp.read(MAX_TORRENT_BYTES + 1)
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        raise CLIError(f"não consegui baixar o .torrent ({redact(e)})") from None
+    if len(data) > MAX_TORRENT_BYTES:
+        raise CLIError("o .torrent passa de 20 MB")
+    return data
+
+
+def classify(raw: str, force_http: bool = False) -> dict:
+    s = raw.strip().strip("<>").strip()
+    if not s:
+        raise CLIError("fonte vazia")
+    if re.search(r"[\x00-\x1f\x7f]", s):
+        raise CLIError("a fonte tem caracteres de controle (quebra de linha?); passe um link por vez")
+    low = s.lower()
+    if low.startswith("magnet:"):
+        infohash, name = parse_magnet(s)
+        return {"kind": "torrent", "type": "magnet", "value": s, "hash": infohash, "name": name}
+    if _HEX40.fullmatch(s):
+        return {"kind": "torrent", "type": "magnet", "value": f"magnet:?xt=urn:btih:{low}", "hash": low, "name": None}
+    if low.startswith(("http://", "https://", "ftp://")):
+        parts = urllib.parse.urlsplit(s)
+        if not parts.hostname:
+            raise CLIError(f"link inválido: {redact(s)}")
+        if parts.path.lower().endswith(".torrent") and not force_http:
+            data = fetch_torrent_url(s)
+            meta = torrent_meta(data)
+            return {"kind": "torrent", "type": "torrent_url", "value": s, "bytes": data, **meta}
+        name = urllib.parse.unquote(parts.path.rstrip("/").rsplit("/", 1)[-1]) or parts.hostname
+        return {"kind": "http", "type": "url", "value": s, "name": name}
+    path = Path(s).expanduser()
+    if path.is_file():
+        if path.stat().st_size > MAX_TORRENT_BYTES:
+            raise CLIError(f"{path} não parece um .torrent (passa de 20 MB)")
+        data = path.read_bytes()
+        meta = torrent_meta(data)
+        return {"kind": "torrent", "type": "torrent_file", "value": str(path.resolve()), "bytes": data, **meta}
+    raise CLIError(f"não reconheci {redact(s)[:80]!r}: use um link http(s), um magnet, o caminho de um .torrent ou um info-hash")
+
+
+def display_source(src: dict) -> str:
+    if src["type"] == "magnet":
+        label = f"magnet {(src.get('hash') or '?')[:12]}…"
+        return f"{label} ({src['name']})" if src.get("name") else label
+    if src["type"] == "torrent_file":
+        return f"arquivo {Path(src['value']).name}"
+    return redact(src["value"])
+
+
+# --------------------------------------------------------------------------- TorBox
+
+
+class TorBoxError(Exception):
+    def __init__(self, code: str, detail: str = "", status: int | None = None):
+        self.code, self.detail, self.status = code, detail or "", status
+        friendly = TORBOX_MESSAGES.get(code)
+        text = f"{friendly} ({code}: {self.detail})" if friendly and self.detail else (friendly or f"{code}: {self.detail}")
+        super().__init__(redact(text))
+
+
+def _multipart(fields: dict, upload=None):
+    boundary = "vpsdl" + secrets.token_hex(16)
+    out = bytearray()
+    for name, value in fields.items():
+        out += f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
+        out += str(value).encode("utf-8") + b"\r\n"
+    if upload:
+        name, filename, content, ctype = upload
+        out += (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'
+                f"Content-Type: {ctype}\r\n\r\n").encode()
+        out += content + b"\r\n"
+    out += f"--{boundary}--\r\n".encode()
+    return bytes(out), f"multipart/form-data; boundary={boundary}"
+
+
+class TorBox:
+    """Cliente mínimo da API do TorBox (https://api.torbox.app/openapi.json)."""
+
+    def __init__(self, key: str, *, max_wait: float = 20, sleeper=time.sleep, on_wait=None):
+        self.key = key
+        self.max_wait = max_wait  # quanto tempo, no total, insistir em erros temporários
+        self.sleeper = sleeper
+        self.on_wait = on_wait
+        _SECRETS.add(key)
+
+    def call(self, method, path, *, params=None, json_body=None, form=None, upload=None, auth=True, timeout=30):
+        url = TORBOX_API + path
+        if params:
+            query = {k: ("true" if v is True else "false" if v is False else v) for k, v in params.items() if v is not None}
+            url += "?" + urllib.parse.urlencode(query)
+        headers = {"User-Agent": UA, "Accept": "application/json"}
+        if auth:
+            headers["Authorization"] = f"Bearer {self.key}"
+        body = None
+        if json_body is not None:
+            body = json.dumps(json_body).encode()
+            headers["Content-Type"] = "application/json"
+        elif form is not None or upload is not None:
+            body, headers["Content-Type"] = _multipart(form or {}, upload)
+        waited, attempt = 0.0, 0
+        while True:
+            attempt += 1
+            code, detail, status, payload, retry_after = self._once(method, url, body, headers, timeout)
+            if code is None:
+                return payload
+            if code not in RETRYABLE and not (status and status >= 500):
+                raise TorBoxError(code, detail, status)
+            if code == "RATE_LIMIT_EXCEEDED":
+                delay = int(retry_after) if (retry_after or "").isdigit() else (300 if "hour" in detail.lower() else 30)
+            else:
+                delay = min(120, 5 * 2 ** (attempt - 1))
+            if waited + delay > self.max_wait:
+                raise TorBoxError(code, detail, status)
+            if self.on_wait:
+                self.on_wait(code, delay)
+            self.sleeper(delay)
+            waited += delay
+
+    @staticmethod
+    def _once(method, url, body, headers, timeout):
+        status = retry_after = None
+        try:
+            request = urllib.request.Request(url, data=body, method=method, headers=headers)
+            with urllib.request.urlopen(request, timeout=timeout) as resp:
+                status, raw = resp.status, resp.read()
+        except urllib.error.HTTPError as e:
+            status, retry_after = e.code, e.headers.get("Retry-After")
+            try:
+                raw = e.read()
+            except (OSError, http.client.HTTPException):
+                raw = b""
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            return "NETWORK", redact(getattr(e, "reason", None) or e), None, None, None
+        try:
+            payload = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict):
+            return f"HTTP_{status}", "resposta inesperada do TorBox", status, None, retry_after
+        if payload.get("success"):
+            return None, None, status, payload, None
+        detail = payload.get("detail") or ""
+        if not isinstance(detail, str):
+            detail = json.dumps(detail, ensure_ascii=False)[:300]
+        return payload.get("error") or f"HTTP_{status}", detail, status, payload, retry_after
+
+    def me(self) -> dict:
+        return self.call("GET", "/user/me").get("data") or {}
+
+    def create(self, *, magnet=None, torrent=None, queued=False, only_cached=False) -> dict:
+        form = {"allow_zip": "false"}
+        if magnet:
+            form["magnet"] = magnet
+        if queued:
+            form["as_queued"] = "true"
+        if only_cached:
+            form["add_only_if_cached"] = "true"
+        upload = ("file", "upload.torrent", torrent, "application/x-bittorrent") if torrent else None
+        return self.call("POST", "/torrents/createtorrent", form=form, upload=upload, timeout=120)
+
+    def get(self, torrent_id: int) -> dict | None:
+        try:
+            payload = self.call("GET", "/torrents/mylist", params={"id": torrent_id, "bypass_cache": True})
+        except TorBoxError as e:
+            if e.code in ("ITEM_NOT_FOUND", "NOT_FOUND"):
+                return None
+            raise
+        data = payload.get("data")
+        if isinstance(data, list):
+            data = next((t for t in data if isinstance(t, dict) and t.get("id") == torrent_id), None)
+        return data if isinstance(data, dict) and data.get("id") is not None else None
+
+    def find_by_hash(self, infohash: str) -> dict | None:
+        wanted = infohash.lower()
+        for offset in range(0, 20001, 1000):
+            payload = self.call("GET", "/torrents/mylist",
+                                params={"bypass_cache": True, "offset": offset, "limit": 1000, "files": False})
+            data = payload.get("data") or []
+            if isinstance(data, dict):
+                data = [data]
+            for t in data:
+                if not isinstance(t, dict):
+                    continue
+                hashes = [str(t.get("hash") or "").lower()] + [str(h).lower() for h in (t.get("alternative_hashes") or [])]
+                if wanted in hashes:
+                    return t
+            if len(data) < 1000:
+                return None
+        return None
+
+    def in_queue(self, infohash: str) -> bool:
+        payload = self.call("GET", "/queued/getqueued", params={"type": "torrent", "bypass_cache": True})
+        data = payload.get("data") or []
+        if isinstance(data, dict):
+            data = [data]
+        return any(isinstance(q, dict) and str(q.get("hash") or "").lower() == infohash.lower() for q in data)
+
+    def cached(self, infohash: str) -> bool:
+        data = self.call("GET", "/torrents/checkcached", params={"hash": infohash, "format": "object"}).get("data")
+        if isinstance(data, dict):
+            return infohash.lower() in {str(k).lower() for k in data}
+        return bool(data)
+
+    def link(self, torrent_id: int, file_id: int) -> str:
+        # Este endpoint só aceita a chave como parâmetro 'token'; a URL nunca vai para logs.
+        payload = self.call("GET", "/torrents/requestdl", auth=False, params={
+            "token": self.key, "torrent_id": torrent_id, "file_id": file_id, "zip_link": False, "redirect": False})
+        url = payload.get("data")
+        if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+            raise TorBoxError("BAD_LINK", "o TorBox não devolveu um link de download")
+        return url
+
+    def delete(self, torrent_id: int) -> None:
+        self.call("POST", "/torrents/controltorrent", json_body={"torrent_id": torrent_id, "operation": "delete"})
+
+
+def load_key(required: bool = True) -> str:
+    try:
+        if KEY_FILE.stat().st_mode & 0o077:
+            os.chmod(KEY_FILE, 0o600)
+        key = KEY_FILE.read_text().strip()
+    except FileNotFoundError:
+        key = ""
+    if not key and required:
+        raise CLIError(
+            "falta a chave da API do TorBox (necessária para magnets e torrents). "
+            f"O usuário pode configurá-la rodando no terminal: {CMD} torbox-key "
+            "(a chave fica em https://torbox.app/settings)")
+    if key:
+        _SECRETS.add(key)
+    return key
+
+
+# --------------------------------------------------------------------------- arquivos
+
+
+_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def safe_name(name: str, limit: int = 240) -> str:
+    name = _CTRL.sub("_", name).replace("/", "_").strip()
+    if name in ("", ".", ".."):
+        name = "_"
+    if len(name.encode("utf-8")) > limit:
+        stem, dot, ext = name.rpartition(".")
+        if not (dot and stem and len(ext) <= 16):
+            stem, ext = name, ""
+        keep = limit - (len(ext.encode("utf-8")) + 1 if ext else 0)
+        stem = stem.encode("utf-8")[:keep].decode("utf-8", "ignore")
+        name = f"{stem}.{ext}" if ext else stem
+    return name
+
+
+def safe_relpath(path: str) -> str:
+    parts = [p for p in re.split(r"[\\/]+", path) if p not in ("", ".", "..")]
+    return "/".join(safe_name(p) for p in parts) or "_"
+
+
+def unique_target(dest: Path, name: str, is_dir: bool) -> Path:
+    candidate = dest / name
+    if not os.path.lexists(candidate):
+        return candidate
+    stem, ext = name, ""
+    if not is_dir:
+        for double in (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"):
+            if name.lower().endswith(double) and len(name) > len(double):
+                stem, ext = name[:-len(double)], name[-len(double):]
+                break
+        else:
+            dot = name.rfind(".")
+            if dot > 0:
+                stem, ext = name[:dot], name[dot:]
+    for n in range(2, 10000):
+        candidate = dest / f"{stem} ({n}){ext}"
+        if not os.path.lexists(candidate):
+            return candidate
+    raise JobFailed(f"nomes demais iguais a {name} em {dest}")
+
+
+def remove_staging(job: dict) -> None:
+    staging = Path(job["staging"])
+    # Defesa: só apaga a pasta temporária do próprio job.
+    if staging.name == job["id"] and staging.parent.name == STAGING:
+        shutil.rmtree(staging, ignore_errors=True)
+        try:
+            staging.parent.rmdir()
+        except OSError:
+            pass
+
+
+def prune_empty_staging(job: dict) -> None:
+    """Remove a pasta temporária de um job que falhou sem baixar nada (sem dados para retomar)."""
+    staging = Path(job["staging"])
+    if staging.name != job["id"] or staging.parent.name != STAGING:
+        return
+    for d in (staging, staging.parent):
+        try:
+            d.rmdir()  # só funciona se estiver vazia
+        except OSError:
+            return
+
+
+def detect_mime(path: str) -> str | None:
+    if not shutil.which("file"):
+        return None
+    try:
+        out = subprocess.run(["file", "--brief", "--mime-type", "--", path], capture_output=True, text=True, timeout=15)
+        return out.stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+# --------------------------------------------------------------------------- aria2c
+
+
+_SUMMARY = re.compile(r"\[#\w+ ([\d.]+)([KMGT]?i?B)/([\d.]+)([KMGT]?i?B)\((\d+)%\)([^\]]*)\]")
+_UNITS = {"B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3, "TiB": 1024 ** 4}
+
+
+def _to_bytes(number: str, unit: str) -> int:
+    return int(float(number) * _UNITS.get(unit, 1))
+
+
+def aria2_message(rc: int, last_error: str | None) -> str:
+    base = ARIA2_ERRORS.get(rc, f"o aria2c saiu com código {rc}")
+    detail = ""
+    if last_error:
+        status = re.search(r"status=(\d{3})", last_error)
+        if status:
+            detail = f"HTTP {status[1]}"
+        else:
+            detail = last_error.split("->")[-1]
+            detail = re.sub(r"\[[^\]]*\.cc:\d+\]|errorCode=\d+|Exception:", "", detail).strip()[:200]
+    return f"{base} ({detail})" if detail else base
+
+
+# --------------------------------------------------------------------------- worker
+
+
+class Worker:
+    def __init__(self, job: dict):
+        self.job = job
+        self.jid = job["id"]
+        self.proc: subprocess.Popen | None = None
+        self.stop_reason: str | None = None
+        self.critical = False  # gravando estado ou movendo arquivos: o sinal espera terminar
+        self._last_save = 0.0
+        fd = os.open(_job_file(self.jid, ".log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        self._log = os.fdopen(fd, "a", encoding="utf-8")
+
+    # utilidades -------------------------------------------------------------
+
+    def log(self, message: str) -> None:
+        self._log.write(time.strftime("%Y-%m-%d %H:%M:%S ") + redact(message) + "\n")
+        self._log.flush()
+
+    def save(self, throttle: float = 0.0) -> None:
+        if throttle and time.time() - self._last_save < throttle:
+            return
+        was_critical, self.critical = self.critical, True
+        try:
+            save_job(self.job)
+        finally:
+            self.critical = was_critical
+        self._last_save = time.time()
+
+    def set_stage(self, stage: str, phase: str) -> None:
+        if self.job.get("phase") != phase:
+            self.log(phase)
+        self.job["stage"], self.job["phase"] = stage, phase
+        self.save()
+
+    def warn(self, message: str) -> None:
+        warnings = self.job.setdefault("warnings", [])
+        if message not in warnings:
+            warnings.append(message)
+            self.log("aviso: " + message)
+
+    def on_signal(self, signum, frame) -> None:
+        self.stop_reason = "cancel" if _job_file(self.jid, ".cancel").exists() else "interrupt"
+        if self.proc is not None:
+            # O aria2c salva o progresso e sai; o laço de leitura percebe e chama check_stop.
+            if self.proc.poll() is None:
+                try:
+                    self.proc.terminate()
+                except OSError:
+                    pass
+        elif not self.critical:
+            # Esperando a API ou dormindo: para na hora em vez de aguardar o timeout da requisição.
+            raise StopRequested(self.stop_reason)
+
+    def check_stop(self) -> None:
+        if self.stop_reason:
+            raise StopRequested(self.stop_reason)
+
+    def sleep(self, seconds: float) -> None:
+        end = time.time() + seconds
+        while True:
+            self.check_stop()
+            left = end - time.time()
+            if left <= 0:
+                return
+            time.sleep(min(1.0, left))
+
+    # ciclo de vida ----------------------------------------------------------
+
+    def run(self) -> None:
+        j = self.job
+        j.update(status="running", error=None, finished_at=None)
+        j.setdefault("started_at", time.time())
+        j["runner"] = {"pid": os.getpid(), "unit": os.environ.get("VPS_DOWNLOAD_UNIT")}
+        self.set_stage("starting", "iniciando")
+        try:
+            if j["kind"] == "http":
+                self.run_http()
+            else:
+                self.run_torrent()
+            self.finalize()
+            self.critical = True
+            j.update(status="done", stage="done", phase="concluído", finished_at=time.time())
+            self.log(f"concluído: {(j.get('result') or {}).get('paths')}")
+        except StopRequested as stop:
+            self.critical = True  # um segundo sinal não pode interromper a limpeza
+            if stop.reason == "cancel":
+                remove_staging(j)
+                j.update(status="canceled", stage="canceled", phase="cancelado", finished_at=time.time())
+            else:
+                j.update(status="interrupted", phase=f"interrompido durante: {j.get('phase')}")
+            self.log(j["phase"])
+        except (JobFailed, TorBoxError, CLIError) as e:
+            self.critical = True
+            j.update(status="failed", error=redact(e), finished_at=time.time())
+            self.log(f"falhou: {j['error']}")
+        except Exception as e:  # noqa: BLE001 - registra qualquer falha no estado do job
+            self.critical = True
+            j.update(status="failed", error=f"erro inesperado: {redact(repr(e))}", finished_at=time.time())
+            self.log(traceback.format_exc())
+        finally:
+            self.critical = True
+            if j.get("status") == "failed":
+                prune_empty_staging(j)
+            j.setdefault("progress", {})["speed"] = 0
+            save_job(j)
+
+    # HTTP -------------------------------------------------------------------
+
+    def run_http(self) -> None:
+        j = self.job
+        staging = Path(j["staging"])
+        staging.mkdir(parents=True, exist_ok=True)
+        for attempt in range(1, 4):
+            self.set_stage("transfer", "baixando para a VPS" + (f" (tentativa {attempt})" if attempt > 1 else ""))
+            rc, err = self.aria2(j["source"]["value"], staging)
+            if rc == 0:
+                break
+            last = aria2_message(rc, err)
+            self.log(f"falha na tentativa {attempt}: {last}")
+            if rc in ARIA2_PERMANENT or attempt == 3:
+                raise JobFailed(last)
+            self.sleep(15 * attempt)  # o aria2c retoma o arquivo parcial na próxima tentativa
+        entries = [p for p in staging.iterdir() if not p.name.endswith(".aria2")]
+        if not entries or any(p.with_name(p.name + ".aria2").exists() for p in entries):
+            raise JobFailed("o aria2c terminou, mas o arquivo ficou incompleto")
+        if len(entries) == 1:
+            j["name"] = entries[0].name
+
+    # TorBox -----------------------------------------------------------------
+
+    def run_torrent(self) -> None:
+        j, t = self.job, self.job["torbox"]
+        Path(j["staging"]).mkdir(parents=True, exist_ok=True)
+        tb = TorBox(load_key(), max_wait=3600, sleeper=self.sleep,
+                    on_wait=lambda code, delay: self.log(f"TorBox respondeu {code}; nova tentativa em {delay}s"))
+        if not t.get("torrent_id") and not t.get("queued_id"):
+            self.submit(tb)
+        if not t.get("torrent_id"):
+            self.wait_queue(tb)
+        info = self.wait_torbox(tb)
+        items = self.plan_files(info)
+        self.download_files(tb, t["torrent_id"], items)
+
+    def submit(self, tb: TorBox) -> None:
+        j, t = self.job, self.job["torbox"]
+        if t.get("hash"):
+            self.set_stage("torbox_submit", "procurando o torrent na conta TorBox")
+            found = tb.find_by_hash(t["hash"])
+            if found:
+                t.update(torrent_id=found["id"], added_by_job=False)
+                j["name"] = found.get("name") or j["name"]
+                self.log(f"o torrent já estava na conta TorBox (id {found['id']}); reaproveitando")
+                self.save()
+                return
+            try:
+                t["cached"] = tb.cached(t["hash"])
+            except TorBoxError as e:
+                self.log(f"não consegui consultar o cache do TorBox: {e}")
+        only_cached = bool(j["options"].get("cached_only"))
+        if only_cached and t.get("cached") is False:
+            raise JobFailed(TORBOX_MESSAGES["DOWNLOAD_NOT_CACHED"])
+        self.set_stage("torbox_submit", "enviando para o TorBox")
+        torrent = Path(j["torrent_file"]).read_bytes() if j.get("torrent_file") else None
+        magnet = None if torrent else j["source"]["value"]
+        try:
+            resp = tb.create(magnet=magnet, torrent=torrent, only_cached=only_cached)
+        except TorBoxError as e:
+            if e.code != "ACTIVE_LIMIT":
+                raise
+            self.log("a conta TorBox está sem vaga para downloads ativos; colocando na fila do TorBox")
+            resp = tb.create(magnet=magnet, torrent=torrent, queued=True)
+        data = resp.get("data") or {}
+        t.update(hash=str(data.get("hash") or t.get("hash") or "").lower() or None,
+                 torrent_id=data.get("torrent_id") or None,
+                 queued_id=data.get("queued_id") or None,
+                 added_by_job=True)
+        if data.get("name"):
+            j["name"] = data["name"]
+        detail = str(resp.get("detail") or "")
+        if "cached" in detail.lower():
+            t["cached"] = True
+        self.log(f"TorBox: {detail}")
+        self.save()
+
+    def wait_queue(self, tb: TorBox) -> None:
+        t = self.job["torbox"]
+        if not t.get("hash"):
+            raise JobFailed("o TorBox não informou o hash do torrent; não consigo acompanhá-lo")
+        self.set_stage("torbox_queue", "na fila do TorBox (a conta está sem vaga para downloads ativos)")
+        start, missing_since = time.time(), None
+        while True:
+            found = tb.find_by_hash(t["hash"])
+            if found:
+                t["torrent_id"] = found["id"]
+                self.save()
+                return
+            if tb.in_queue(t["hash"]):
+                missing_since = None
+            else:
+                missing_since = missing_since or time.time()
+                if time.time() - missing_since > 600:
+                    raise JobFailed("o torrent saiu da fila do TorBox sem aparecer na lista de downloads")
+            if time.time() - start > TORBOX_WAIT_LIMIT:
+                raise JobFailed(f"o torrent ficou mais de {TORBOX_WAIT_LIMIT // 3600} h na fila do TorBox. "
+                                f"Para esperar mais: {CMD} resume {self.jid}")
+            self.save()
+            self.sleep(60)
+
+    def wait_torbox(self, tb: TorBox) -> dict:
+        j, t = self.job, self.job["torbox"]
+        start, delay, missing_since = time.time(), 3, None
+        while True:
+            info = tb.get(t["torrent_id"])
+            if info is None:
+                # Logo depois do createtorrent o TorBox pode levar alguns segundos para listar o torrent.
+                missing_since = missing_since or time.time()
+                if time.time() - missing_since > 180:
+                    raise JobFailed(f"o torrent {t['torrent_id']} não existe mais na conta TorBox; crie um novo job com add")
+                self.sleep(5)
+                continue
+            missing_since = None
+            if info.get("name"):
+                j["name"] = info["name"]
+            state = str(info.get("download_state") or "?")
+            t.update(state=state, progress=float(info.get("progress") or 0), speed=info.get("download_speed") or 0,
+                     eta=info.get("eta"), seeds=info.get("seeds"), peers=info.get("peers"),
+                     size=info.get("size") or t.get("size"))
+            if info.get("download_present") and (info.get("download_finished") or t["progress"] >= 1) and info.get("files"):
+                t.update(progress=1.0, speed=0, eta=0)
+                self.save()
+                return info
+            low = state.lower()
+            if "error" in low or low == "missingfiles":
+                raise JobFailed(f"o TorBox reportou erro no torrent (estado: {state})")
+            self.set_stage("torbox_download", "o TorBox está baixando o torrent")
+            if time.time() - start > TORBOX_WAIT_LIMIT:
+                raise JobFailed(f"o TorBox não terminou em {TORBOX_WAIT_LIMIT // 3600} h; o torrent continua na conta. "
+                                f"Para esperar mais: {CMD} resume {self.jid}")
+            self.sleep(delay)
+            delay = min(30, delay + 3)
+
+    def plan_files(self, info: dict) -> list[dict]:
+        j = self.job
+        raw = [f for f in (info.get("files") or []) if isinstance(f, dict) and f.get("id") is not None]
+        if not raw:
+            raise JobFailed("o TorBox não listou nenhum arquivo neste torrent")
+        items = [{"id": f["id"],
+                  "rel": safe_relpath(str(f.get("name") or f.get("short_name") or f"arquivo-{f['id']}")),
+                  "size": int(f.get("size") or 0),
+                  "infected": bool(f.get("infected")),
+                  "done": False} for f in raw]
+        if len(items) == 1:
+            items[0]["rel"] = safe_name(str(raw[0].get("short_name") or items[0]["rel"].rsplit("/", 1)[-1]))
+        else:
+            roots = {it["rel"].split("/", 1)[0] for it in items}
+            if len(roots) != 1 or any("/" not in it["rel"] for it in items):
+                root = safe_name(str(info.get("name") or j.get("name") or f"torrent-{self.jid}"))
+                for it in items:
+                    it["rel"] = f"{root}/{it['rel']}"
+        seen: set[str] = set()
+        for it in items:
+            base, n = it["rel"], 2
+            while it["rel"] in seen:
+                it["rel"] = f"{base} ({n})"
+                n += 1
+            seen.add(it["rel"])
+        previous = {f.get("id"): f for f in j.get("files") or []}
+        for it in items:
+            old = previous.get(it["id"])
+            if old and old.get("rel") == it["rel"] and old.get("done"):
+                it["done"] = True
+            if it["infected"]:
+                self.warn(f"o TorBox marcou como possivelmente infectado: {it['rel']}")
+        j["files"] = items
+        self.save()
+        return items
+
+    def download_files(self, tb: TorBox, torrent_id: int, items: list[dict]) -> None:
+        j = self.job
+        staging = Path(j["staging"])
+        total = sum(it["size"] for it in items)
+        remaining = sum(it["size"] for it in items if not it["done"])
+        free = shutil.disk_usage(staging).free
+        if remaining + DISK_MARGIN > free:
+            raise JobFailed(f"espaço insuficiente em {j['dest']}: o torrent precisa de {fmt_bytes(remaining)} "
+                            f"e há {fmt_bytes(free)} livres")
+        count = len(items)
+        done_bytes = sum(it["size"] for it in items if it["done"])
+        done_count = sum(1 for it in items if it["done"])
+        j["progress"] = {"done": done_bytes, "total": total, "files_done": done_count, "files_total": count, "speed": 0}
+        for it in items:
+            if it["done"]:
+                continue
+            target = staging / it["rel"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            control = target.with_name(target.name + ".aria2")
+            if it["size"] == 0:
+                target.touch()
+            elif not (target.exists() and not control.exists() and target.stat().st_size == it["size"]):
+                self.fetch_file(tb, torrent_id, it, target, done_bytes, total, done_count, count)
+            it["done"] = True
+            done_bytes += it["size"]
+            done_count += 1
+            j["progress"].update(done=done_bytes, files_done=done_count, speed=0)
+            self.save()
+
+    def fetch_file(self, tb, torrent_id, it, target, done_bytes, total, done_count, count) -> None:
+        label = f"transferindo do TorBox para a VPS ({done_count + 1}/{count}): {it['rel']}"
+        last = "?"
+        for attempt in range(1, 4):
+            self.set_stage("transfer", label if attempt == 1 else f"{label} (tentativa {attempt})")
+            url = tb.link(torrent_id, it["id"])
+            rc, err = self.aria2(url, target.parent, target.name, base_done=done_bytes, total=total,
+                                 files_done=done_count, files_total=count)
+            if rc == 0 and target.exists() and not target.with_name(target.name + ".aria2").exists():
+                if it["size"] and target.stat().st_size != it["size"]:
+                    self.warn(f"tamanho diferente do informado pelo TorBox: {it['rel']}")
+                return
+            last = aria2_message(rc, err)
+            self.log(f"falha ao transferir {it['rel']} (tentativa {attempt}): {last}")
+            if rc in (9, 16, 17, 18):  # disco cheio ou erro de escrita: repetir não adianta
+                break
+            self.sleep(15 * attempt)
+        raise JobFailed(f"não consegui transferir {it['rel']} do TorBox: {last}")
+
+    # aria2c -----------------------------------------------------------------
+
+    def aria2(self, url, out_dir, out_name=None, *, base_done=0, total=None, files_done=0, files_total=1):
+        connections = str(self.job["options"].get("connections") or 4)
+        cmd = ["aria2c", "--continue=true",
+               f"--max-connection-per-server={connections}", f"--split={connections}", "--min-split-size=4M",
+               "--file-allocation=none", "--allow-overwrite=false", "--auto-file-renaming=false",
+               "--always-resume=false", "--max-resume-failure-tries=3", "--max-tries=10", "--retry-wait=10",
+               "--connect-timeout=30", "--timeout=60", "--auto-save-interval=10", "--summary-interval=5",
+               "--show-console-readout=false", "--console-log-level=warn", "--download-result=hide",
+               "--enable-color=false", "--follow-torrent=false", "--follow-metalink=false",
+               "--remote-time=true", "--content-disposition-default-utf8=true", "--input-file=-"]
+        # O link vai pela entrada padrão (formato de input file do aria2c), não pela linha de comando,
+        # para que links assinados e tokens não apareçam em `ps` para outros usuários da máquina.
+        entry = f"{url}\n  dir={out_dir}\n" + (f"  out={out_name}\n" if out_name else "")
+        if any(c in str(x) for x in (url, out_dir, out_name or "") for c in "\r\n"):
+            raise JobFailed("link ou caminho com quebra de linha")
+        self.check_stop()
+        progress = self.job.setdefault("progress", {})
+        progress.update(done=base_done, total=total, files_done=files_done, files_total=files_total, speed=0)
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     text=True, errors="replace", bufsize=1)
+        try:
+            self.proc.stdin.write(entry)
+            self.proc.stdin.close()
+        except OSError:
+            pass  # o aria2c saiu antes de ler; o código de saída explica
+        last_error = None
+        try:
+            for line in self.proc.stdout:
+                line = _ANSI.sub("", line).strip()
+                if not line:
+                    continue
+                m = _SUMMARY.search(line)
+                if m:
+                    speed = re.search(r"DL:([\d.]+)([KMGT]?i?B)", m[6])
+                    progress.update(done=base_done + _to_bytes(m[1], m[2]),
+                                    speed=_to_bytes(speed[1], speed[2]) if speed else 0)
+                    if total is None:
+                        progress["total"] = _to_bytes(m[3], m[4])
+                    self.save(throttle=3)
+                    continue
+                if line.startswith(("***", "===", "---", "FILE:", "[#")):
+                    continue
+                self.log("aria2c: " + line)
+                if "errorCode=" in line or line.startswith("->") or "ERROR" in line:
+                    last_error = redact(line)
+        finally:
+            rc = self.proc.wait()
+            self.proc = None
+        self.check_stop()
+        return rc, last_error
+
+    # final ------------------------------------------------------------------
+
+    def finalize(self) -> None:
+        j = self.job
+        staging, dest = Path(j["staging"]), Path(j["dest"])
+        self.set_stage("finalize", "movendo para a pasta de destino")
+        for control in staging.rglob("*.aria2"):
+            control.unlink()
+        entries = sorted(staging.iterdir(), key=lambda p: p.name)
+        if not entries:
+            raise JobFailed("nada foi baixado")
+        moved = []
+        self.critical = True  # não interromper no meio da mudança de pasta
+        try:
+            with GlobalLock("finalize"):  # evita que dois jobs escolham o mesmo nome livre
+                for entry in entries:
+                    target = unique_target(dest, entry.name, entry.is_dir())
+                    os.rename(entry, target)
+                    moved.append(target)
+            remove_staging(j)
+        finally:
+            self.critical = False
+        files = []
+        for m in moved:
+            if m.is_dir():
+                files += [{"path": str(f), "size": f.stat().st_size} for f in sorted(m.rglob("*")) if f.is_file()]
+            else:
+                files.append({"path": str(m), "size": m.stat().st_size})
+        j["result"] = {"paths": [str(m) for m in moved], "files": files, "total": sum(f["size"] for f in files)}
+        j["progress"].update(done=j["result"]["total"], total=j["result"]["total"], speed=0)
+        if j["kind"] == "http" and len(files) == 1:
+            path = files[0]["path"]
+            mime = detect_mime(path)
+            files[0]["mime"] = mime
+            if mime == "text/html":
+                self.warn("o arquivo parece uma página HTML, não o arquivo esperado; confira se o link é de download direto")
+            if mime == "application/x-bittorrent" or path.lower().endswith(".torrent"):
+                self.warn(f"o arquivo baixado é um .torrent; para baixar o conteúdo pelo TorBox: {CMD} add '{path}'")
+
+
+def run_worker(jid: str) -> int:
+    ensure_state_dirs()
+    lock = JobLock(jid)
+    if not lock.acquire():
+        return 0  # outro worker já cuida deste job
+    try:
+        job = load_job(jid)
+        if job.get("status") in ("done", "canceled"):
+            return 0
+        worker = Worker(job)
+        signal.signal(signal.SIGTERM, worker.on_signal)
+        signal.signal(signal.SIGINT, worker.on_signal)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        worker.run()
+        return 0 if job["status"] == "done" else 1
+    finally:
+        lock.release()
+
+
+def launch_worker(job: dict) -> str:
+    """Inicia o worker fora da sessão do agente. Devolve uma descrição de onde ele roda."""
+    jid = job["id"]
+    script = os.path.realpath(__file__)
+    python = sys.executable or "/usr/bin/python3"
+    log = _job_file(jid, ".log")
+    runner_file = _job_file(jid, ".runner")
+    reason = "systemd-run não encontrado"
+    if shutil.which("systemd-run"):
+        unit = f"vps-download-{jid}-{int(time.time())}"
+        cmd = ["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}",
+               f"--description=vps-download job {jid}", f"--working-directory={STATE_DIR}",
+               f"--property=StandardOutput=append:{log}", f"--property=StandardError=append:{log}",
+               "--setenv=PATH=/usr/local/bin:/usr/bin:/bin", f"--setenv=HOME={HOME}",
+               "--setenv=LANG=C.UTF-8", f"--setenv=VPS_DOWNLOAD_UNIT={unit}.service"]
+        cmd += [f"--setenv={k}={os.environ[k]}" for k in PASSTHROUGH_ENV if os.environ.get(k)]
+        cmd += ["--", python, "-I", script, "_worker", jid]
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if result.returncode == 0:
+                write_private(runner_file, json.dumps({"unit": f"{unit}.service"}).encode())
+                return f"Roda em segundo plano na unidade systemd {unit}.service."
+            reason = result.stderr.strip()[:200] or f"código {result.returncode}"
+        except (OSError, subprocess.SubprocessError) as e:
+            reason = str(e)
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "ab") as fh:
+        proc = subprocess.Popen([python, "-I", script, "_worker", jid], stdin=subprocess.DEVNULL, stdout=fh,
+                                stderr=fh, cwd=STATE_DIR, start_new_session=True, close_fds=True)
+    write_private(runner_file, json.dumps({"pid": proc.pid}).encode())
+    return (f"Roda em segundo plano como processo {proc.pid} (systemd indisponível: {reason}). "
+            "Pode parar se a sessão do agente for encerrada.")
+
+
+def stop_worker(jid: str) -> None:
+    try:
+        runner = json.loads(_job_file(jid, ".runner").read_text())
+    except (OSError, ValueError):
+        runner = {}
+    if runner.get("unit"):
+        subprocess.run(["systemctl", "--user", "stop", runner["unit"]], capture_output=True, timeout=150)
+    elif runner.get("pid"):
+        try:
+            if jid.encode() in Path(f"/proc/{runner['pid']}/cmdline").read_bytes():
+                os.kill(runner["pid"], signal.SIGTERM)
+        except (OSError, ValueError):
+            pass
+
+
+# --------------------------------------------------------------------------- exibição
+
+
+def progress_text(p: dict) -> str:
+    done, total = p.get("done") or 0, p.get("total")
+    text = f"{fmt_bytes(done)} de {fmt_bytes(total)} ({done * 100 / total:.0f}%)" if total else fmt_bytes(done)
+    if (p.get("files_total") or 1) > 1:
+        text = f"{p.get('files_done', 0)}/{p['files_total']} arquivos · {text}"
+    if p.get("speed"):
+        text += f" · {fmt_bytes(p['speed'])}/s"
+        if total and total > done:
+            text += f" · faltam ~{fmt_duration((total - done) / p['speed'])}"
+    return text
+
+
+def torbox_text(t: dict) -> str:
+    state = str(t.get("state") or "?")
+    parts = [TB_STATES.get(state.lower(), state), f"{(t.get('progress') or 0) * 100:.0f}%"]
+    if t.get("size"):
+        parts.append(fmt_bytes(t["size"]))
+    if t.get("speed"):
+        parts.append(f"{fmt_bytes(t['speed'])}/s")
+    if t.get("eta") and t.get("speed"):
+        parts.append(f"faltam ~{fmt_duration(t['eta'])}")
+    if t.get("seeds") is not None:
+        parts.append(f"{t['seeds']} seeds")
+    return " · ".join(parts)
+
+
+def kind_label(job: dict) -> str:
+    return "torrent via TorBox" if job["kind"] == "torrent" else "link direto"
+
+
+def describe(job: dict) -> str:
+    status = effective_status(job)
+    jid = job["id"]
+    lines = [f"[{jid}] {STATUS_PT.get(status, status)} · {kind_label(job)} · {job.get('name') or job['source']['display']}"]
+    t = job.get("torbox") or {}
+    if status in ACTIVE:
+        lines.append(f"  Fase: {job.get('phase')}")
+        if job.get("stage") == "torbox_download":
+            lines.append(f"  TorBox: {torbox_text(t)} (torrent {t.get('torrent_id')})")
+        elif job.get("stage") == "transfer" and job.get("progress"):
+            lines.append(f"  Progresso: {progress_text(job['progress'])}")
+        lines.append(f"  Destino: {job['dest']}")
+        lines.append(f"  Acompanhar: {CMD} wait {jid}")
+    elif status == "done":
+        result = job.get("result") or {}
+        files, paths = result.get("files") or [], result.get("paths") or []
+        if len(files) == 1:
+            lines.append(f"  Arquivo: {files[0]['path']} ({fmt_bytes(files[0]['size'])})")
+        else:
+            root = paths[0] if len(paths) == 1 else job["dest"]
+            lines.append(f"  Pasta: {root} ({len(files)} arquivos, {fmt_bytes(result.get('total'))})")
+            for f in files[:12]:
+                rel = os.path.relpath(f["path"], root)
+                lines.append(f"    {rel} ({fmt_bytes(f['size'])})")
+            if len(files) > 12:
+                lines.append(f"    … e mais {len(files) - 12} arquivos")
+        took = (job.get("finished_at") or 0) - (job.get("started_at") or job.get("created_at") or 0)
+        lines.append(f"  Levou {fmt_duration(took)} · concluído {ago(job.get('finished_at'))}")
+    elif status == "failed":
+        lines.append(f"  Erro: {job.get('error')}")
+        lines.append(f"  Tentar de novo: {CMD} resume {jid} · Detalhes: {CMD} log {jid}")
+    elif status == "interrupted":
+        lines.append(f"  O processo parou antes de terminar ({job.get('phase')}).")
+        lines.append(f"  Retomar de onde parou: {CMD} resume {jid}")
+    elif status == "canceled":
+        lines.append("  Cancelado; os arquivos parciais foram apagados.")
+    if t.get("torrent_id") and not (status in ACTIVE and job.get("stage") == "torbox_download"):
+        cache = " · estava em cache" if t.get("cached") else ""
+        lines.append(f"  TorBox: torrent {t['torrent_id']}{cache}")
+    for warning in job.get("warnings") or []:
+        lines.append(f"  Aviso: {warning}")
+    return "\n".join(lines)
+
+
+def short_line(job: dict) -> str:
+    status = effective_status(job)
+    if status in ACTIVE:
+        if job.get("stage") == "torbox_download":
+            info = f"TorBox {(job.get('torbox') or {}).get('progress', 0) * 100:.0f}%"
+        elif job.get("stage") == "transfer" and job.get("progress"):
+            p = job["progress"]
+            info = f"VPS {p['done'] * 100 / p['total']:.0f}%" if p.get("total") else "baixando"
+        else:
+            info = str(job.get("phase") or "")[:40]
+    elif status == "done":
+        info = fmt_bytes((job.get("result") or {}).get("total"))
+    elif status == "failed":
+        info = str(job.get("error") or "")[:60]
+    else:
+        info = ""
+    name = str(job.get("name") or job["source"]["display"])
+    name = name if len(name) <= 42 else name[:41] + "…"
+    return f"{job['id']}  {STATUS_PT.get(status, status):<13} {name:<42}  {info}  ({ago(job.get('created_at'))})"
+
+
+def public_view(job: dict) -> dict:
+    view = json.loads(json.dumps(job))
+    view["status"] = effective_status(job)
+    view["source"].pop("value", None)
+    return view
+
+
+def wait_jobs(ids: list[str], timeout: int) -> int:
+    deadline = time.time() + max(0, timeout)
+    last_report = time.time()
+    while True:
+        jobs = [load_job(i) for i in ids]
+        pending = [j for j in jobs if effective_status(j) in ACTIVE]
+        if not pending or time.time() >= deadline:
+            break
+        if time.time() - last_report >= 60:
+            for j in pending:
+                print(f"… {short_line(j)}", flush=True)
+            last_report = time.time()
+        time.sleep(2)
+    print("\n\n".join(describe(j) for j in jobs))
+    if pending:
+        waiting = " ".join(j["id"] for j in pending)
+        print(f"\nAinda em andamento; continua em segundo plano. Para esperar mais: {CMD} wait {waiting} --timeout {timeout}")
+    bad = [j for j in jobs if effective_status(j) in ("failed", "canceled", "interrupted")]
+    return 1 if bad else 0
+
+
+# --------------------------------------------------------------------------- comandos
+
+
+def cmd_add(args) -> int:
+    ensure_state_dirs()
+    dest = (Path(args.dir).expanduser() if args.dir else DEFAULT_DEST).resolve()
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise CLIError(f"não consegui criar a pasta {dest}: {e.strerror}") from None
+    if not os.access(dest, os.W_OK):
+        raise CLIError(f"sem permissão de escrita em {dest}")
+    sources = [classify(s, force_http=args.http) for s in args.sources]
+    if any(s["kind"] == "torrent" for s in sources):
+        load_key()
+    options = {"cached_only": bool(args.cached_only), "connections": args.connections}
+    created = []
+    for src in sources:
+        jid = "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(6))
+        while _job_file(jid, ".json").exists():
+            jid = "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(6))
+        default_name = f"torrent {src['hash'][:12]}" if src.get("hash") else "download"
+        job = {
+            "id": jid, "version": 1, "kind": src["kind"],
+            "source": {"type": src["type"], "value": src["value"], "display": display_source(src)},
+            "name": src.get("name") or default_name,
+            "dest": str(dest), "staging": str(dest / STAGING / jid),
+            "status": "queued", "stage": "starting", "phase": "aguardando início",
+            "created_at": time.time(), "options": options,
+            "progress": {}, "files": [], "result": None, "warnings": [], "error": None,
+        }
+        if src["kind"] == "torrent":
+            job["torbox"] = {"hash": src.get("hash"), "torrent_id": None, "queued_id": None,
+                             "added_by_job": None, "size": src.get("size")}
+            if src.get("bytes"):
+                torrent_copy = _job_file(jid, ".torrent")
+                write_private(torrent_copy, src["bytes"])
+                job["torrent_file"] = str(torrent_copy)
+        save_job(job)
+        created.append(jid)
+        print(f"Job {jid} criado: {kind_label(job)} · {job['name']}")
+        print(f"  Destino: {dest}")
+        if args.foreground:
+            run_worker(jid)
+        else:
+            print(f"  {launch_worker(job)}")
+    if args.foreground:
+        print()
+        print("\n\n".join(describe(load_job(j)) for j in created))
+        return 0 if all(load_job(j)["status"] == "done" for j in created) else 1
+    if args.wait:
+        print()
+        return wait_jobs(created, args.wait)
+    print(f"Acompanhar: {CMD} wait {' '.join(created)}")
+    return 0
+
+
+def cmd_status(args) -> int:
+    ensure_state_dirs()
+    if args.id:
+        job = load_job(resolve_id(args.id))
+        print(json.dumps(public_view(job), ensure_ascii=False, indent=1) if args.json else describe(job))
+        return 0
+    jobs = all_jobs()
+    if not args.all:
+        jobs = jobs[:15]
+    if args.json:
+        print(json.dumps([public_view(j) for j in jobs], ensure_ascii=False, indent=1))
+        return 0
+    if not jobs:
+        print(f"Nenhum job ainda. Para baixar algo: {CMD} add 'LINK_OU_MAGNET'")
+        return 0
+    for job in jobs:
+        print(short_line(job))
+    print(f"\nDetalhes de um job: {CMD} status ID")
+    return 0
+
+
+def cmd_wait(args) -> int:
+    ensure_state_dirs()
+    return wait_jobs([resolve_id(i) for i in args.ids], args.timeout)
+
+
+def resume_one(jid: str) -> str:
+    job = load_job(jid)
+    if worker_running(jid):
+        return f"O job {jid} já está rodando."
+    if job["status"] == "done":
+        return f"O job {jid} já foi concluído."
+    if job["status"] == "canceled":
+        raise CLIError(f"o job {jid} foi cancelado; crie outro com: {CMD} add")
+    lock = JobLock(jid)
+    if not lock.acquire():
+        return f"O job {jid} já está rodando."
+    try:
+        job = load_job(jid)
+        job.update(status="queued", error=None, phase="retomando")
+        save_job(job)
+    finally:
+        lock.release()
+    _job_file(jid, ".cancel").unlink(missing_ok=True)
+    return f"Job {jid} retomado. {launch_worker(job)}"
+
+
+def cmd_resume(args) -> int:
+    ensure_state_dirs()
+    if args.all:
+        stuck = [j["id"] for j in all_jobs() if effective_status(j) == "interrupted"]
+        for jid in stuck:
+            print(resume_one(jid))
+        if not stuck:
+            print("Nenhum job interrompido.")
+        return 0
+    if not args.id:
+        raise CLIError("informe o ID do job (ou --all para retomar todos os interrompidos)")
+    jid = resolve_id(args.id)
+    print(resume_one(jid))
+    if args.wait:
+        print()
+        return wait_jobs([jid], args.wait)
+    return 0
+
+
+def cmd_cancel(args) -> int:
+    ensure_state_dirs()
+    jid = resolve_id(args.id)
+    job = load_job(jid)
+    messages = []
+    if job["status"] in ("done", "canceled") and not worker_running(jid):
+        messages.append(f"O job {jid} já estava {STATUS_PT[job['status']]}; nada para parar.")
+    else:
+        flag = _job_file(jid, ".cancel")
+        flag.touch()
+        try:
+            if worker_running(jid):
+                stop_worker(jid)
+                for _ in range(120):
+                    if not worker_running(jid):
+                        break
+                    time.sleep(0.5)
+                else:
+                    raise CLIError(f"o processo do job {jid} não parou; tente de novo")
+            lock = JobLock(jid)
+            if not lock.acquire():
+                raise CLIError(f"o job {jid} voltou a rodar; tente cancelar de novo")
+            try:
+                job = load_job(jid)
+                if job["status"] != "canceled":
+                    remove_staging(job)
+                    job.update(status="canceled", stage="canceled", phase="cancelado", finished_at=time.time())
+                    save_job(job)
+            finally:
+                lock.release()
+        finally:
+            flag.unlink(missing_ok=True)
+        messages.append(f"Job {jid} cancelado; os arquivos parciais foram apagados.")
+    if args.remove_torbox:
+        torrent_id = (job.get("torbox") or {}).get("torrent_id")
+        if torrent_id:
+            TorBox(load_key()).delete(torrent_id)
+            messages.append(f"Torrent {torrent_id} apagado da conta TorBox.")
+        else:
+            messages.append("Este job não tem torrent na conta TorBox.")
+    print("\n".join(messages))
+    return 0
+
+
+def cmd_log(args) -> int:
+    ensure_state_dirs()
+    jid = resolve_id(args.id)
+    try:
+        lines = _job_file(jid, ".log").read_text(errors="replace").splitlines()
+    except FileNotFoundError:
+        lines = []
+    print("\n".join(redact(line) for line in lines[-args.lines:]) or "(log vazio)")
+    return 0
+
+
+def cmd_torbox_key(args) -> int:
+    if sys.stdin.isatty():
+        key = getpass.getpass("Chave da API do TorBox (https://torbox.app/settings): ")
+    else:
+        key = sys.stdin.read()
+    key = key.strip()
+    if not key or len(key) > 512 or any(c.isspace() for c in key):
+        raise CLIError("chave vazia ou inválida; cole só a chave, sem espaços")
+    _SECRETS.add(key)
+    summary = "sem validação"
+    if not args.no_check:
+        data = TorBox(key).me()
+        plan = PLAN_NAMES.get(data.get("plan"), f"plano {data.get('plan')}")
+        expires = str(data.get("premium_expires_at") or "")[:10]
+        summary = f"chave válida, plano {plan}" + (f", assinatura até {expires}" if expires else "")
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(CONFIG_DIR, 0o700)
+    write_private(KEY_FILE, (key + "\n").encode())
+    print(f"Chave do TorBox salva em {KEY_FILE} ({summary}).")
+    return 0
+
+
+def cmd_doctor(args) -> int:
+    ok = True
+    print(f"vps-download {VERSION} ({os.path.realpath(__file__)})")
+    aria2 = shutil.which("aria2c")
+    if aria2:
+        version = subprocess.run([aria2, "--version"], capture_output=True, text=True).stdout.splitlines()
+        print(f"ok     {version[0] if version else 'aria2c'}")
+    else:
+        ok = False
+        print("FALHA  aria2c não encontrado (instale com: sudo apt install aria2)")
+    state = ""
+    if shutil.which("systemd-run"):
+        state = subprocess.run(["systemctl", "--user", "is-system-running"], capture_output=True, text=True).stdout.strip()
+    if state in ("running", "degraded"):
+        print("ok     systemd do usuário: os downloads continuam se a sessão do agente acabar")
+    else:
+        print("aviso  systemd do usuário indisponível: os downloads rodam como processo separado "
+              "e podem parar se a sessão do agente for encerrada")
+    probe = DEFAULT_DEST
+    while not probe.exists():
+        probe = probe.parent
+    print(f"ok     destino padrão {DEFAULT_DEST}: {fmt_bytes(shutil.disk_usage(probe).free)} livres")
+    key = load_key(required=False)
+    if not key:
+        print(f"aviso  sem chave do TorBox: links diretos funcionam; para magnets e torrents rode {CMD} torbox-key")
+    else:
+        try:
+            data = TorBox(key).me()
+            plan = PLAN_NAMES.get(data.get("plan"), f"plano {data.get('plan')}")
+            expires = str(data.get("premium_expires_at") or "")[:10]
+            print(f"ok     TorBox: chave válida, plano {plan}" + (f", assinatura até {expires}" if expires else ""))
+        except TorBoxError as e:
+            ok = False
+            print(f"FALHA  TorBox: {e}")
+    if JOBS_DIR.exists():
+        active = [j for j in all_jobs() if effective_status(j) in ACTIVE]
+        print(f"info   {len(active)} job(s) em andamento")
+    return 0 if ok else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="vps-download",
+        description="Baixa arquivos para esta VPS: links http(s) direto pelo aria2c; magnets, .torrent e "
+                    "info-hashes pela conta TorBox. Cada pedido vira um job em segundo plano.")
+    parser.add_argument("--version", action="version", version=f"vps-download {VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMANDO")
+
+    p = sub.add_parser("add", help="baixa um ou mais links, magnets, .torrent ou info-hashes")
+    p.add_argument("sources", nargs="+", metavar="FONTE",
+                   help="link http(s)/ftp, magnet, caminho ou link de .torrent, ou info-hash de 40 caracteres")
+    p.add_argument("--dir", help=f"pasta de destino (padrão: {DEFAULT_DEST})")
+    p.add_argument("--wait", type=int, nargs="?", const=90, default=0, metavar="SEG",
+                   help="espera até SEG segundos (padrão 90) e mostra o resultado; o download segue depois disso")
+    p.add_argument("--cached-only", action="store_true",
+                   help="só usa o TorBox se o torrent já estiver em cache lá (não ocupa vaga nem espera)")
+    p.add_argument("--http", action="store_true", help="baixa o próprio arquivo .torrent em vez do conteúdo")
+    p.add_argument("--connections", type=int, default=4, choices=range(1, 17), metavar="N",
+                   help="conexões por arquivo no aria2c (1-16, padrão 4)")
+    p.add_argument("--foreground", action="store_true", help="roda neste terminal, sem segundo plano")
+    p.set_defaults(func=cmd_add)
+
+    p = sub.add_parser("status", help="lista os jobs recentes ou mostra um job")
+    p.add_argument("id", nargs="?", metavar="ID")
+    p.add_argument("--all", action="store_true", help="lista todos os jobs, não só os 15 mais recentes")
+    p.add_argument("--json", action="store_true", help="saída em JSON")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("wait", help="espera jobs terminarem (ou o tempo acabar) e mostra o resultado")
+    p.add_argument("ids", nargs="+", metavar="ID")
+    p.add_argument("--timeout", type=int, default=90, metavar="SEG", help="máximo de espera em segundos (padrão 90)")
+    p.set_defaults(func=cmd_wait)
+
+    p = sub.add_parser("resume", help="retoma um job interrompido ou que falhou, do ponto onde parou")
+    p.add_argument("id", nargs="?", metavar="ID")
+    p.add_argument("--all", action="store_true", help="retoma todos os jobs interrompidos")
+    p.add_argument("--wait", type=int, nargs="?", const=90, default=0, metavar="SEG")
+    p.set_defaults(func=cmd_resume)
+
+    p = sub.add_parser("cancel", help="para um job e apaga os arquivos parciais")
+    p.add_argument("id", metavar="ID")
+    p.add_argument("--remove-torbox", action="store_true",
+                   help="também apaga o torrent da conta TorBox (vale para jobs concluídos)")
+    p.set_defaults(func=cmd_cancel)
+
+    p = sub.add_parser("log", help="mostra o log de um job")
+    p.add_argument("id", metavar="ID")
+    p.add_argument("--lines", type=int, default=40, metavar="N")
+    p.set_defaults(func=cmd_log)
+
+    p = sub.add_parser("torbox-key", help="salva a chave da API do TorBox (lida da entrada padrão)")
+    p.add_argument("--no-check", action="store_true", help="não valida a chave no TorBox antes de salvar")
+    p.set_defaults(func=cmd_torbox_key)
+
+    p = sub.add_parser("doctor", help="confere aria2c, systemd, espaço em disco e a chave do TorBox")
+    p.set_defaults(func=cmd_doctor)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["_worker"] and len(argv) == 2:
+        return run_worker(argv[1])
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args) or 0
+    except (CLIError, TorBoxError) as e:
+        print(f"Erro: {e}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
